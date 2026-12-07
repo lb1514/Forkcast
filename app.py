@@ -3,12 +3,13 @@ Forkcast: a little forecast for your next favourite bite.
 PPOL 5205 Concept Showcase · Laalithya Bhiminani
 
 Screens: landing -> quiz (one question at a time) -> results.
-The recommender logic (build_profile, score_restaurants, explain, apply_feedback) is unchanged
-from the original version:
+Recommender logic. Version 2 (after offline evaluation, 05_evaluation.ipynb):
+  - adds a popularity term (P) to the score, weight 1.0
+  - when several association rules point to the same type, the strongest one is kept
   1. Quiz              -> starting taste profile (+1 chosen, -0.5 rejected)
   2. Association rules -> expand the profile with related restaurant types
   3. LDA themes        -> what each restaurant is praised for / criticised for
-  4. Scoring           -> taste match + praised themes - dealbreakers + adjusted rating
+  4. Scoring           -> taste match + praised themes - dealbreakers + adjusted rating + popularity
   5. Feedback          -> Love it / Pass update the profile and re-rank
 """
 import html
@@ -40,6 +41,14 @@ MAIN_FOOD = FOOD_WORDS + (r"|lounge|tavern|\bgrill\b|\bfood\b|kitchen|eatery|buf
                           r"|taqueria|tapas|bbq|barbecue|poke|ramen|sushi|dumpling|soup|chocolate|night ?club|hookah|izakaya"
                           r"|smoothie|gelato|pastry|patisserie|wings|chicken|burger|hot dog|falafel|kebab|shawarma|halal|espresso")
 restaurants = restaurants[restaurants["main_category"].fillna("").str.lower().str.contains(MAIN_FOOD, regex=True)].copy()
+
+# Popularity (v2): log of the number of reviews, scaled 0-1 within each city.
+# The evaluation showed it raises hit rate (0.8% -> 2.5%) and taste match (36% -> 40%)
+# while still recommending ~800 different restaurants (vs 69 for a plain "most popular" list).
+_logn = np.log1p(restaurants["n_reviews"])
+_min, _max = _logn.groupby(restaurants["city"]).transform("min"), _logn.groupby(restaurants["city"]).transform("max")
+restaurants["pop"] = (_logn - _min) / (_max - _min)
+W_POP = 1.0
 
 # Names for the LDA themes (pos_0 and neg_6 are Google-translated text, so they are not used)
 POS_THEMES = {
@@ -104,13 +113,15 @@ def build_profile(answers):
     adventurous = answers["novelty"] == NEW_OR_FAMILIAR[1]
     strength = 0.9 if adventurous else 0.6
     liked = {g: s for g, s in groups.items() if s > 0}
+    from_rule = set()   # v2: types added by a rule can be replaced by a stronger rule
     for _, r in rules.iterrows():
         a, b = r["if_user_likes"], r["they_also_like"]
-        if a in liked and groups.get(b, 0) == 0:
+        if a in liked and (groups.get(b, 0) == 0 or b in from_rule):
             add = strength * r["confidence"] * min(liked[a], 1.5)
             if add > groups.get(b, 0):
                 groups[b] = add
                 sources[b] = ("rule", a, r["confidence"], r["lift"])
+                from_rule.add(b)
     if adventurous:
         for g in LESS_COMMON:
             if groups.get(g, 0) >= 0:
@@ -120,7 +131,7 @@ def build_profile(answers):
 
 
 def score_restaurants(df, profile):
-    """Stage 3 + 4: taste match (A) + praised themes (B) - dealbreakers (C) + adjusted rating (D)."""
+    """Stage 3 + 4: taste match (A) + praised themes (B) - dealbreakers (C) + adjusted rating (D) + popularity (P)."""
     g = profile["groups"]
     A = df["taste_groups"].apply(lambda gs: float(np.mean([np.clip(g.get(x, 0), -1, 1.5) for x in gs])) if gs else 0.0)
     B = pd.Series(0.0, index=df.index)
@@ -134,7 +145,8 @@ def score_restaurants(df, profile):
     D = ((df["adj_rating"] - 4.0) / 0.8).clip(0, 1)
     out = df.copy()
     out["A"], out["B"], out["C"], out["D"] = A, B.clip(0, 1.5), C.clip(0, 2), D
-    out["score"] = 1.0 * out["A"] + 0.6 * out["B"] - 0.6 * out["C"] + 0.6 * out["D"]
+    out["P"] = df["pop"]
+    out["score"] = 1.0 * out["A"] + 0.6 * out["B"] - 0.6 * out["C"] + 0.6 * out["D"] + W_POP * out["P"]
     return out.sort_values("score", ascending=False)
 
 
@@ -608,8 +620,11 @@ else:
             "3. **Topic modelling (LDA).** Recurring themes in positive reviews (what places are praised for) and "
             "negative reviews (common complaints).\n"
             "4. **Scoring.** Taste match + praised themes you value − your dealbreakers + a rating adjusted for how "
-            "many reviews support it (ratings shown on cards are these adjusted ratings).\n"
-            "5. **Feedback.** Love it and Pass nudge your profile, and the list re-ranks.")
+            "many reviews support it (ratings shown on cards are these adjusted ratings) + how popular the place is.\n"
+            "5. **Feedback.** Love it and Pass nudge your profile, and the list re-ranks.\n\n"
+            "**Tested offline** on 2,000 past reviewers (older 80% of their reviews → quiz answers, newest 20% hidden): "
+            "Forkcast found a place they later loved for 2.5% of them (random: 0.2%), while recommending ~800 different "
+            "restaurants instead of the same few famous ones.")
         top_rules = rules.sort_values("lift", ascending=False).head(8)
         rows_html = "".join(
             f"<tr><td>{html.escape(r.if_user_likes)}</td><td>{html.escape(r.they_also_like)}</td>"
